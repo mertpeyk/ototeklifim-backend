@@ -5,6 +5,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { prisma } from '../db.js';
 
 const uploadDir = path.resolve(process.cwd(), 'uploads');
+const imageTransformConcurrency = Math.max(
+  1,
+  Number.parseInt(process.env.IMAGE_TRANSFORM_CONCURRENCY || '2', 10) || 2,
+);
+let activeImageTransforms = 0;
+const pendingImageTransforms: Array<() => void> = [];
+let sharpConfigured = false;
 
 mkdirSync(uploadDir, { recursive: true });
 
@@ -29,28 +36,50 @@ function canOptimize(contentType: string) {
   return /^image\/(?:jpe?g|png|webp|avif|heic|heif)$/i.test(contentType);
 }
 
+async function withImageTransformSlot<T>(transform: () => Promise<T>): Promise<T> {
+  if (activeImageTransforms >= imageTransformConcurrency) {
+    await new Promise<void>((resolve) => pendingImageTransforms.push(resolve));
+  }
+
+  activeImageTransforms += 1;
+  try {
+    return await transform();
+  } finally {
+    activeImageTransforms -= 1;
+    pendingImageTransforms.shift()?.();
+  }
+}
+
 async function optimizeImage(content: Buffer, variant: Exclude<ImageVariant, 'original'>) {
   const { default: sharp } = await import('sharp');
-  const image = sharp(content, { failOn: 'none' }).rotate();
-
-  if (variant === 'thumb') {
-    return image
-      .resize({ width: 640, height: 480, fit: 'cover', position: 'centre', withoutEnlargement: true })
-      .webp({ quality: 76, effort: 4 })
-      .toBuffer();
+  if (!sharpConfigured) {
+    sharp.concurrency(1);
+    sharp.cache({ memory: 32, files: 0, items: 64 });
+    sharpConfigured = true;
   }
 
-  if (variant === 'card') {
-    return image
-      .resize({ width: 800, height: 600, fit: 'cover', position: 'centre', withoutEnlargement: true })
-      .webp({ quality: 80, effort: 4 })
-      .toBuffer();
-  }
+  return withImageTransformSlot(async () => {
+    const image = sharp(content, { failOn: 'none' }).rotate();
 
-  return image
-    .resize({ width: 1600, height: 1200, fit: 'inside', withoutEnlargement: true })
-    .webp({ quality: 84, effort: 4 })
-    .toBuffer();
+    if (variant === 'thumb') {
+      return image
+        .resize({ width: 640, height: 480, fit: 'cover', position: 'centre', withoutEnlargement: true })
+        .webp({ quality: 76, effort: 4 })
+        .toBuffer();
+    }
+
+    if (variant === 'card') {
+      return image
+        .resize({ width: 800, height: 600, fit: 'cover', position: 'centre', withoutEnlargement: true })
+        .webp({ quality: 80, effort: 4 })
+        .toBuffer();
+    }
+
+    return image
+      .resize({ width: 1600, height: 1200, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 84, effort: 4 })
+      .toBuffer();
+  });
 }
 
 async function sendUploadedImage(

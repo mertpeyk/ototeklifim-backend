@@ -4,7 +4,7 @@
     "limitOverride": {
       "containers": {
         "cpu": 1,
-        "memoryBytes": 1073741824
+        "memoryBytes": 2147483648
       }
     },
     "preDeployCommand": "npm run db:push && npm run db:seed && npm run catalog:refresh",
